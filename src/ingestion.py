@@ -16,7 +16,10 @@ from langchain_community.vectorstores import FAISS
 # CONFIG
 # ─────────────────────────────────────────────
 DATASET_NAME    = "keivalya/MedQuad-MedicalQnADataset"
-FAISS_INDEX_PATH = "data/faiss_index"
+# Absolute path anchored to THIS file's directory, so the prebuilt index is
+# always found regardless of the working directory the app is launched from.
+# (A bare relative path only resolved correctly when the app chdir'd into src/.)
+FAISS_INDEX_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "faiss_index")
 EMBEDDING_MODEL  = "all-MiniLM-L6-v2"
 
 CHUNK_SIZE    = 700

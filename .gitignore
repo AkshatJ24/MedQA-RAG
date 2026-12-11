@@ -11,7 +11,10 @@ data/eval_results/
 
 # VS Code
 .vscode/
+.claude/ 
 
+# Project Guide
+ProjectGuide/
 # Windows
 Thumbs.db
 desktop.ini

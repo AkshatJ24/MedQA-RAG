@@ -9,6 +9,7 @@ Features:
 """
 
 import os
+import time
 import logging
 from dotenv import load_dotenv
 
@@ -30,6 +31,19 @@ log = logging.getLogger(__name__)
 # ─────────────────────────────────────────────
 SIMILARITY_THRESHOLD = 0.70   # below this score → trigger fallback
 TOP_K               = 5       # number of chunks to retrieve
+
+# ── Latency / generation tuning ──────────────────────────────
+# gpt-oss-20b is a *reasoning* model: higher effort = more hidden
+# "thinking" tokens before the answer = slower. For grounded extraction
+# from retrieved context, "low" is plenty and much faster.
+REASONING_EFFORT      = "low"
+MAX_COMPLETION_TOKENS = 1024   # FAQ answers are short; caps worst-case latency
+GENERATION_TEMPERATURE = 0.3   # lower = settles faster + more faithful to context
+
+# The pre-retrieval typo-fix (rewrite_query) adds a second, serial LLM
+# round-trip to EVERY query. Set to False for the lowest possible latency
+# (retrieval is fairly robust to minor typos on its own).
+ENABLE_QUERY_REWRITE  = True
 
 FALLBACK_RESPONSE = (
     "I do not have enough verified information to answer this question. "
@@ -166,10 +180,10 @@ def get_llm():
         model="openai/gpt-oss-20b",
         api_key=groq_api_key,
         base_url="https://api.groq.com/openai/v1",
-        temperature=1,
-        max_completion_tokens=2048,
+        temperature=GENERATION_TEMPERATURE,
+        max_completion_tokens=MAX_COMPLETION_TOKENS,
         top_p=1,
-        model_kwargs={"reasoning_effort": "medium"},
+        model_kwargs={"reasoning_effort": REASONING_EFFORT},
     )
 
 
@@ -194,6 +208,10 @@ def rewrite_query(query: str, llm) -> str:
         "diabetis symptons"→ "diabetes symptoms"
         "Metformin" (correct drug name) → "Metformin" (unchanged)
     """
+    # Latency switch: skip the extra LLM round-trip entirely when disabled.
+    if not ENABLE_QUERY_REWRITE:
+        return query
+
     system_prompt = (
         "You are a medical query corrector. Fix any spelling mistakes in the "
         "following user question, especially medical terms, drug names, and "
@@ -202,7 +220,9 @@ def rewrite_query(query: str, llm) -> str:
     )
 
     try:
-        response = llm.invoke([
+        # The corrected question is short — cap tokens so this helper call
+        # stays fast and never rambles.
+        response = llm.bind(max_completion_tokens=120).invoke([
             SystemMessage(content=system_prompt),
             HumanMessage(content=query)
         ])
@@ -239,18 +259,27 @@ class HealthcareQAChain:
             "fallback": bool          # True if zero-guessing policy triggered
         }
         """
+        t0 = time.perf_counter()
+
         # 0. LLM query rewrite — fix medical typos before embedding
         #    Uses the same Groq LLM with a tiny prompt — no extra API needed
         #    e.g. "Asthama symptons" → "Asthma symptoms"
         query = rewrite_query(query, self.llm)
+        t_rewrite = time.perf_counter()
 
         # 1. Check context reliability — returns one of three states:
         #    "reliable"     → proceed to generation
         #    "insufficient" → medical query but not in our dataset
         #    "out_of_domain"→ not a medical query at all
         status, docs = is_context_reliable(self.vectorstore, query)
+        t_gate = time.perf_counter()
 
         if status == "out_of_domain":
+            log.info(
+                f"[timing] rewrite={t_rewrite - t0:.2f}s "
+                f"gate={t_gate - t_rewrite:.2f}s "
+                f"total={t_gate - t0:.2f}s  (out_of_domain — no generation call)"
+            )
             return {
                 "answer":   OUT_OF_DOMAIN_RESPONSE,
                 "sources":  [],
@@ -259,6 +288,11 @@ class HealthcareQAChain:
             }
 
         if status == "insufficient":
+            log.info(
+                f"[timing] rewrite={t_rewrite - t0:.2f}s "
+                f"gate={t_gate - t_rewrite:.2f}s "
+                f"total={t_gate - t0:.2f}s  (insufficient — no generation call)"
+            )
             return {
                 "answer":   FALLBACK_RESPONSE,
                 "sources":  [],
@@ -298,6 +332,7 @@ class HealthcareQAChain:
         # We need docs for both context text AND source attribution later,
         # so retrieve once and store in a shared variable
         retrieved_docs = retriever.invoke(query)
+        t_retrieve = time.perf_counter()
 
         rag_chain = (
             {
@@ -312,8 +347,18 @@ class HealthcareQAChain:
 
         # 4. Run
         answer = rag_chain.invoke(query)
+        t_gen = time.perf_counter()
         if not answer:
             answer = FALLBACK_RESPONSE
+
+        # Per-query latency breakdown (shows in the terminal running the app)
+        log.info(
+            f"[timing] rewrite={t_rewrite - t0:.2f}s "
+            f"gate={t_gate - t_rewrite:.2f}s "
+            f"retrieve={t_retrieve - t_gate:.2f}s "
+            f"generate={t_gen - t_retrieve:.2f}s "
+            f"total={t_gen - t0:.2f}s"
+        )
 
         # 5. Update memory with this turn
         self.chat_history.append(HumanMessage(content=query))
