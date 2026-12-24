@@ -25,7 +25,7 @@ import sys
 from contextlib import asynccontextmanager
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -40,11 +40,47 @@ from langchain_core.messages import HumanMessage, AIMessage
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from chain import HealthcareQAChain  # noqa: E402
+from ratelimit import (  # noqa: E402
+    RateLimiter,
+    RateLimitExceeded,
+    client_key,
+)
+
+# Groq signals its own quota with this; it reaches us through LangChain
+# unchanged. Caught so the caller gets a readable 503 instead of a bare 500.
+try:
+    from openai import RateLimitError as UpstreamRateLimit  # noqa: E402
+except ImportError:            # openai missing: nothing to special-case
+    class UpstreamRateLimit(Exception):
+        pass
 
 # Longest conversation accepted from a client. History arrives in the request
 # body, so without a cap a caller could grow the prompt — and the Groq token
 # bill — without limit. 20 messages = 10 turns.
 MAX_HISTORY_MESSAGES = 20
+
+# Guards the two endpoints that spend Groq quota. See ratelimit.py for why
+# there are two limits rather than one.
+limiter = RateLimiter()
+
+UPSTREAM_BUSY = (
+    "The language model is rate limited right now. This demo runs on a free "
+    "Groq allowance of 100 requests a day, shared by everyone. Please try again later."
+)
+
+
+def enforce_limit(request: Request) -> None:
+    """Refuse with 429 + Retry-After, or return and let the request run."""
+    try:
+        limiter.check(client_key(request))
+    except RateLimitExceeded as exc:
+        log.warning("Rate limited (%s): %s", exc.scope, client_key(request))
+        raise HTTPException(
+            status_code=429,
+            detail=exc.detail,
+            headers={"Retry-After": str(exc.retry_after)},
+        ) from exc
+
 
 # The Stage 2 frontend. It is served from this same origin as the API, which
 # is exactly why no CORS configuration is required.
@@ -152,6 +188,9 @@ class HealthResponse(BaseModel):
     status: str
     index_loaded: bool
     chunk_count: int | None
+    # How much of today's shared question budget is gone. Exposed so the
+    # demo can be monitored without reading container logs.
+    usage: dict | None = None
 
 
 class EvalRunSummary(BaseModel):
@@ -226,7 +265,7 @@ def sse(event: str, data: dict) -> str:
 # ENDPOINTS
 # ─────────────────────────────────────────────
 @app.post("/api/ask", response_model=AskResponse)
-async def ask(req: AskRequest) -> AskResponse:
+async def ask(req: AskRequest, request: Request) -> AskResponse:
     """
     Answer one question against retrieved NIH MedQuAD context.
 
@@ -237,11 +276,18 @@ async def ask(req: AskRequest) -> AskResponse:
     if qa_chain is None:
         raise HTTPException(status_code=503, detail="Chain is still loading")
 
+    enforce_limit(request)
+
     history = from_wire(req.history[-MAX_HISTORY_MESSAGES:])
 
     # chain.ask() is synchronous and makes blocking HTTP calls to Groq, so it
     # must not run on the event loop — that would stall every other request.
-    result = await run_in_threadpool(qa_chain.ask, req.question, history)
+    try:
+        result = await run_in_threadpool(qa_chain.ask, req.question, history)
+    except UpstreamRateLimit as exc:
+        log.warning("Groq rate limit reached: %s", exc)
+        raise HTTPException(status_code=503, detail=UPSTREAM_BUSY,
+                            headers={"Retry-After": "900"}) from exc
 
     return AskResponse(
         answer=result["answer"],
@@ -254,7 +300,7 @@ async def ask(req: AskRequest) -> AskResponse:
 
 
 @app.post("/api/ask/stream")
-async def ask_stream(req: AskRequest) -> StreamingResponse:
+async def ask_stream(req: AskRequest, request: Request) -> StreamingResponse:
     """
     Same as `/api/ask`, but streams the answer token-by-token over
     Server-Sent Events. Total latency is unchanged — what improves is
@@ -274,6 +320,10 @@ async def ask_stream(req: AskRequest) -> StreamingResponse:
     if qa_chain is None:
         raise HTTPException(status_code=503, detail="Chain is still loading")
 
+    # Before the response starts: once streaming begins the status is 200
+    # and a 429 can no longer be expressed.
+    enforce_limit(request)
+
     history = from_wire(req.history[-MAX_HISTORY_MESSAGES:])
 
     async def events():
@@ -283,6 +333,9 @@ async def ask_stream(req: AskRequest) -> StreamingResponse:
                 if "history" in event:
                     event["history"] = history_to_json(event["history"])
                 yield sse(kind, event)
+        except UpstreamRateLimit as exc:
+            log.warning("Groq rate limit reached mid-stream: %s", exc)
+            yield sse("error", {"detail": UPSTREAM_BUSY})
         except Exception as exc:                      # noqa: BLE001
             log.exception("Streaming failed")
             yield sse("error", {"detail": str(exc)})
@@ -305,7 +358,8 @@ async def health() -> HealthResponse:
     """Readiness probe. Also reports how many chunks the loaded index holds."""
     if qa_chain is None:
         return HealthResponse(
-            status="loading", index_loaded=False, chunk_count=None
+            status="loading", index_loaded=False, chunk_count=None,
+            usage=limiter.snapshot(),
         )
 
     faiss_index = getattr(qa_chain.vectorstore, "index", None)
@@ -313,6 +367,7 @@ async def health() -> HealthResponse:
         status="ok",
         index_loaded=True,
         chunk_count=getattr(faiss_index, "ntotal", None),
+        usage=limiter.snapshot(),
     )
 
 

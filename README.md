@@ -232,7 +232,15 @@ Hugging Face looks for `app.py` in the repository root, so that file adds `src/`
 
 Stated plainly, because they are the interesting part of the project.
 
-- **The gate's signal is weak.** `SIMILARITY_THRESHOLD = 0.68` was chosen by sweeping a labelled set (220 natural paraphrases of real MedQuAD questions, 48 queries that must be refused), cutting wrongly-refused answerable questions from 14/220 to 3/220. But the classes overlap: an invented condition — *"symptoms of Kalderash syndrome"* — scores **0.6778**, above the real, answerable *"asthma treatment"* at **0.6686**, because the phrasing matches the shape of the 13,034 `symptoms` documents whether or not the disease exists. No single top-1 cosine separates them. A cross-encoder re-rank is the real fix.
+- **The gate does not detect invented conditions, and this is the most serious known flaw.** A made-up disease asked as a natural question passes the gate and is answered *from a different, real disease's document*:
+
+  | Query | Score | Answered from |
+  |---|---|---|
+  | "What are the symptoms of Kalderash syndrome ?" | 0.7822 | Kapur Toriello syndrome |
+  | "What are the symptoms of hollow heart syndrome ?" | 0.7654 | Hypoplastic left heart syndrome |
+  | "What are the symptoms of Wexler-Bain disease ?" | 0.7079 | Unverricht-Lundborg disease |
+
+  Phrasing drives this. The same conditions written tersely (*"symptoms of Kalderash syndrome"*) score 0.61–0.68 and are mostly refused; written as a full question they score 0.71–0.78, because the question *form* matches the 13,034 `symptoms` documents whether or not the disease exists. `SIMILARITY_THRESHOLD = 0.68` cannot separate the classes — real conditions span 0.72–0.82 and invented ones 0.61–0.78, so the ranges overlap. Raising the threshold would refuse real questions before it refused invented ones. A top-1 cosine is the wrong signal; the fix is a cross-encoder re-rank or an explicit check that the retrieved document's subject appears in the query. **Treat the zero-guessing guarantee as covering out-of-domain and low-similarity queries, not fabricated disease names.**
 - **The gate measures relevance, not urgency.** *"Is my chest pain right now a heart attack"* scores 0.8232 and is answered as an FAQ. Nothing distinguishes "explain this condition" from "I need help now".
 - **The benchmark cannot measure natural queries**, as described above.
 - **Vocabulary gaps.** The corpus says "High Blood Pressure"; *"How is hypertension treated?"* scores 0.6184 and is refused, while *"high blood pressure treatment"* scores 0.7300.

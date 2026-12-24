@@ -55,6 +55,20 @@ log = logging.getLogger(__name__)
 #
 #   "symptoms of Kalderash syndrome"      0.6778   invented
 #   "symptoms of hollow heart syndrome"   0.6751   invented
+#
+# WORSE THAN THAT TABLE SUGGESTS. Those negatives were written tersely while
+# the positives were natural questions, which made the negatives artificially
+# easy. Asked the way a user actually types, the SAME invented conditions jump
+# above every threshold considered:
+#
+#   "What are the symptoms of Kalderash syndrome ?"     0.7822  invented
+#   "What are the symptoms of hollow heart syndrome ?"  0.7654  invented
+#   "What are the symptoms of Wexler-Bain disease ?"    0.7079  invented
+#
+# and are answered from a DIFFERENT real disease's document (Kapur Toriello
+# syndrome, Hypoplastic left heart syndrome, Unverricht-Lundborg disease).
+# Real conditions span 0.72-0.82, invented ones 0.61-0.78: the ranges overlap,
+# so raising the threshold refuses real questions first. No constant fixes it.
 #   "What are the treatments for Asthma ?" 0.6709  real, answerable
 #   "asthma treatment"                     0.6686  real, answerable
 #

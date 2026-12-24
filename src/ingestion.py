@@ -6,7 +6,6 @@ Columns: qtype | Question | Answer
 
 import os
 import logging
-from datasets import load_dataset
 from langchain_core.documents import Document
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_huggingface import HuggingFaceEmbeddings
@@ -39,6 +38,12 @@ log = logging.getLogger(__name__)
 # STEP 1: Load dataset
 # ─────────────────────────────────────────────
 def load_medquad():
+    # Imported here, not at module scope, because this is the only place it
+    # is used and only index BUILDING needs it. Serving loads an index that
+    # already exists, so the deployed container can skip `datasets`
+    # entirely — and with it pyarrow and a large dependency tree.
+    from datasets import load_dataset
+
     log.info(f"Loading dataset: {DATASET_NAME}")
     dataset = load_dataset(DATASET_NAME, split="train")
     log.info(f"Loaded {len(dataset)} rows.")

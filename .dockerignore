@@ -1,0 +1,24 @@
+# Keeps the build context small and stops local-only material reaching the image.
+.git
+.github
+.hf
+ProjectGuide
+docs
+.env
+*.md
+__pycache__
+**/__pycache__
+*.pyc
+.venv
+venv
+.streamlit
+
+# The old Streamlit UI and scratch files are not served by the container.
+src/app.py
+src/app_old.py
+src/test.py
+app.py
+
+# Evaluation inputs are not needed at runtime; the RESULTS under
+# src/data/eval_results are, because the dashboard reads them.
+src/eval.py

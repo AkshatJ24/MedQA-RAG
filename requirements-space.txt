@@ -1,0 +1,41 @@
+# Runtime dependencies for the deployed container (see Dockerfile).
+#
+# requirements.txt stays the full DEVELOPMENT set — it also installs Streamlit,
+# RAGAS, datasets and pandas, which are needed to run the old UI, build the
+# index and score the evaluation, but not to SERVE the API. Dropping them here
+# removes pyarrow and a large dependency tree from the image.
+#
+# Two rules keep the two files from drifting:
+#   1. Anything imported at module scope on the serving path (api.py, chain.py,
+#      ingestion.py, config.py) must appear here.
+#   2. Anything only used for building or evaluating is imported inside the
+#      function that needs it, so it can stay out.
+# config.py already guards `import streamlit` in try/except, and ingestion.py
+# imports `datasets` inside load_medquad(), so neither is required to serve.
+
+langchain
+langchain-core
+langchain-community
+langchain-huggingface
+langchain-openai
+langchain-text-splitters
+
+# Vector search over the pre-built index.
+faiss-cpu
+
+# Embeddings. Pulls torch and transformers — by far the largest component.
+sentence-transformers
+
+# ChatOpenAI talks to Groq through its OpenAI-compatible endpoint; `openai`
+# also provides the RateLimitError that api.py turns into a readable 503.
+openai
+
+python-dotenv
+
+fastapi
+uvicorn[standard]
+
+# FastAPI pulls this in anyway, but api.py imports it directly for the
+# request and response models, so it is declared rather than relied on
+# as somebody else's transitive dependency.
+pydantic
