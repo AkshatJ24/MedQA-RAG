@@ -204,12 +204,17 @@ MedQA-RAG/
 │   └── data/
 │       ├── faiss_index/   # FAISS index (Git LFS)
 │       └── eval_results/  # Timestamped CSV + JSON results
+├── app.py                 # Space entry point — a shim that runs src/app.py
 ├── docs/images/           # README screenshots
 ├── .hf/                   # Hugging Face Space front-matter + injector
 ├── .github/workflows/     # GitHub → Space sync
+├── .streamlit/            # Streamlit theme config
+├── packages.txt           # apt packages for the Space (git-lfs)
 ├── .env                   # GROQ_API_KEY (never committed)
 └── requirements.txt
 ```
+
+Hugging Face looks for `app.py` in the repository root, so that file adds `src/` to the path and launches the Streamlit UI from there.
 
 ---
 
