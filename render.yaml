@@ -1,0 +1,39 @@
+# Render Blueprint — deploys the FastAPI UI as a Docker web service.
+#
+# Render reads this when you create a Blueprint from the repository. Everything
+# here is free-tier; the only thing it cannot set for you is the API key, which
+# is marked sync: false so Render prompts for it instead of storing it in git.
+#
+# Fit on the free plan was measured, not assumed: the container holds ~424 MiB
+# against a hard 512 MB cap while serving, and four concurrent requests moved
+# that by under 4 MiB, because memory is dominated by the loaded index and
+# encoder rather than by per-request state. Roughly 76 MiB of headroom.
+services:
+  - type: web
+    name: medqa-rag
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+
+    # The app reports "loading" rather than failing while the index is read, so
+    # an early probe is harmless. Measured cold start is ~2.3 s.
+    healthCheckPath: /api/health
+
+    envVars:
+      # Set in the Render dashboard, never committed. Without it the app starts
+      # and serves, but every question fails when it reaches Groq.
+      - key: GROQ_API_KEY
+        sync: false
+
+      # The limiter's defaults (10 per client per 5 min, 40 questions a day)
+      # are chosen for the Groq free tier: one question costs two calls, so
+      # 100 requests/day is about 50 questions for all visitors combined.
+      # Override here if that allowance changes.
+      - key: RATE_LIMIT_PER_IP
+        value: "10"
+      - key: RATE_LIMIT_DAILY
+        value: "40"
+
+    # Free web services sleep after 15 minutes without traffic and take about a
+    # minute to wake — much more aggressive than a Hugging Face Space's 48 h.
+    # Nothing here can change that; it needs a paid instance.

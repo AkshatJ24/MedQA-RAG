@@ -1,3 +1,6 @@
+# syntax=docker/dockerfile:1
+# ^ required: the index-fetch step below uses a heredoc, which needs the
+#   BuildKit Dockerfile frontend 1.4 or newer.
 # ─────────────────────────────────────────────────────────────
 # MedQA RAG System — container image for Hugging Face Spaces.
 #
@@ -55,10 +58,42 @@ TextEmbedding(model_name='sentence-transformers/all-MiniLM-L6-v2')"
 # src/data/faiss_index layout must be preserved exactly as it is in the repo.
 COPY --chown=user:user src/ /app/src/
 
+# The FAISS index is tracked in git-LFS. A build host that clones without
+# fetching LFS objects gets ~130-byte pointer files instead of 85 MB of index,
+# and the app would fail at startup with an unhelpful deserialisation error.
+#
+# So: detect a pointer and fetch the real file instead. The source is the
+# Hugging Face Space, where this exact index already lives and is public. That
+# also avoids spending GitHub's 1 GB/month LFS bandwidth on every redeploy,
+# which a push-to-deploy host would otherwise burn through in about a dozen
+# builds. Uses urllib rather than curl so nothing extra is installed.
+ARG INDEX_URL=https://huggingface.co/spaces/iamAkshat/MedQA-RAG-assistant/resolve/main/src/data/faiss_index
+RUN python - "$INDEX_URL" <<'PY'
+import os, sys, urllib.request
+base = sys.argv[1].rstrip("/")
+d = "/app/src/data/faiss_index"
+for name, least in (("index.faiss", 50_000_000), ("index.pkl", 20_000_000)):
+    path = os.path.join(d, name)
+    size = os.path.getsize(path) if os.path.exists(path) else 0
+    with open(path, "rb") as f:
+        head = f.read(42)
+    if size > least and not head.startswith(b"version https://git-lfs"):
+        print(f"{name}: {size/1e6:.1f} MB already present", flush=True)
+        continue
+    print(f"{name}: {size} bytes is a git-LFS pointer - downloading", flush=True)
+    urllib.request.urlretrieve(f"{base}/{name}", path)
+    got = os.path.getsize(path)
+    if got < least:
+        raise SystemExit(f"{name}: downloaded only {got} bytes, expected >= {least}")
+    print(f"{name}: fetched {got/1e6:.1f} MB", flush=True)
+PY
+
 WORKDIR /app/src
 
-# 7860 is the port Hugging Face routes to by default. Changing it here means
-# also setting app_port in the Space front-matter.
+# 7860 is the port Hugging Face routes to by default. Render and similar hosts
+# inject their own $PORT instead, so the value is read at runtime with 7860 as
+# the fallback; EXPOSE is only documentation and does not bind anything.
+ENV PORT=7860
 EXPOSE 7860
 
 # Measured cold start is 2.3 s from `docker run` to a healthy /api/health
@@ -68,10 +103,14 @@ EXPOSE 7860
 # failing while the index is still being read, so an early probe is harmless.
 HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
     CMD python -c "\
-import urllib.request,sys; \
-sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:7860/api/health',timeout=5).status==200 else 1)"
+import os,urllib.request,sys; \
+p=os.environ.get('PORT','7860'); \
+sys.exit(0 if urllib.request.urlopen(f'http://127.0.0.1:{p}/api/health',timeout=5).status==200 else 1)"
 
 # One worker on purpose: the FAISS index and the embedding model are held in
 # memory per process, so a second worker would double a ~700 MB footprint. It
 # is also what makes the in-process rate limiter correct — see ratelimit.py.
-CMD ["python", "-m", "uvicorn", "api:app", "--host", "0.0.0.0", "--port", "7860", "--workers", "1"]
+# Shell form on purpose, so $PORT is expanded at run time rather than baked in
+# at build time. `exec` keeps uvicorn as PID 1 so it receives SIGTERM directly
+# and shuts down cleanly instead of being killed after a timeout.
+CMD ["sh", "-c", "exec python -m uvicorn api:app --host 0.0.0.0 --port ${PORT:-7860} --workers 1"]
