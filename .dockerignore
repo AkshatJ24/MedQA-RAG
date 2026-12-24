@@ -23,8 +23,6 @@ venv
 # saved nothing worth that.
 
 # Scratch files, not referenced by either UI.
-src/app_old.py
-src/test.py
 
 # Evaluation inputs are not needed at runtime; the RESULTS under
 # src/data/eval_results are, because the dashboard reads them.
