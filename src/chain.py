@@ -33,7 +33,36 @@ log = logging.getLogger(__name__)
 # ─────────────────────────────────────────────
 # CONFIG
 # ─────────────────────────────────────────────
-SIMILARITY_THRESHOLD = 0.70   # below this score → trigger fallback
+# Below this score → trigger fallback.
+#
+# Re-tuned 0.70 → 0.68 on 2026-12-24 against a labelled set: 220 natural
+# paraphrases of real MedQuAD questions (so the answering document is known
+# to exist) plus 48 queries that must be refused — out-of-domain, triage,
+# and 20 invented conditions.
+#
+#   threshold   answerable refused   out-of-domain accepted
+#   0.70        14 / 220              1 / 48
+#   0.68         3 / 220              1 / 48     ← chosen
+#   0.66         2 / 220              1 / 48
+#
+# 0.68 strictly beats 0.70 here: it recovers 11 answerable questions and
+# admits nothing extra.
+#
+# BUT THE NUMBER IS NOT THE REAL FIX, and the margin is 0.004.
+# The two classes overlap. Invented conditions score ABOVE real answerable
+# treatment questions, because "symptoms of X syndrome" matches the shape of
+# the 13,034 symptom documents whether or not X exists:
+#
+#   "symptoms of Kalderash syndrome"      0.6778   invented
+#   "symptoms of hollow heart syndrome"   0.6751   invented
+#   "What are the treatments for Asthma ?" 0.6709  real, answerable
+#   "asthma treatment"                     0.6686  real, answerable
+#
+# So no single top-1 cosine can separate them, and 0.68 only works because
+# it happens to land in a 0.004 gap. Fixing this properly needs a better
+# signal — a cross-encoder re-rank, or checking that the retrieved document's
+# subject actually appears in the query — not a better constant.
+SIMILARITY_THRESHOLD = 0.68
 TOP_K               = 5       # number of chunks to retrieve
 
 # ── Retrieval shape ──────────────────────────────────────────
@@ -79,6 +108,19 @@ GENERATION_TEMPERATURE = 0.3   # lower = settles faster + more faithful to conte
 # Decision 2026-12-24: correctness over latency. Refusing a misspelled
 # medical question is a worse failure than answering it 0.46s later.
 ENABLE_QUERY_REWRITE  = True
+
+# ── Follow-up questions ──────────────────────────────────────
+# The rewriter used to see the question and nothing else, so a follow-up
+# was embedded exactly as typed: "How is it treated?" went to FAISS as
+# "How is it treated?", matched Stevens-Johnson syndrome at cos 0.5472,
+# and was refused. Multi-turn was single-turn for anything with a pronoun.
+#
+# It now also receives the tail of the conversation and resolves the
+# reference before embedding. Still ONE LLM call — the condensing
+# instructions ride along with the typo-fixing ones, so this costs no
+# extra round-trip.
+HISTORY_TURNS = 4     # messages of context (2 exchanges) handed to the rewriter
+HISTORY_CHARS = 240   # per message; answers are long and only the topic matters
 
 FALLBACK_RESPONSE = (
     "I do not have enough verified information to answer this question. "
@@ -258,35 +300,98 @@ def get_llm():
 #   - Won't "correct" Ibuprofen → Improper
 #   - Handles complex disease names correctly
 # ─────────────────────────────────────────────
-def rewrite_query(query: str, llm) -> str:
-    """
-    Uses the LLM to fix typos and clarify medical queries before retrieval.
-    Returns the corrected query — or the original if already correct.
+TYPO_ONLY_PROMPT = (
+    "You are a medical query corrector. Fix any spelling mistakes in the "
+    "following user question, especially medical terms, drug names, and "
+    "disease names. Return ONLY the corrected question with no explanation. "
+    "If it is already correct, return it as is. Do not answer the question."
+)
 
-    Examples:
-        "Asthama"          → "Asthma"
-        "diabetis symptons"→ "diabetes symptoms"
-        "Metformin" (correct drug name) → "Metformin" (unchanged)
+FOLLOW_UP_PROMPT = (
+    "You rewrite a user's latest question so that it can be understood on "
+    "its own, without the conversation. The result is used to search a "
+    "medical reference index, so it must name its subject explicitly.\n\n"
+    "Rules:\n"
+    "1. If the question refers back to the conversation — 'it', 'that', "
+    "'this disease', 'what about children' — replace the reference with "
+    "the thing it refers to, taken from the conversation.\n"
+    "2. Fix spelling mistakes, especially disease and drug names. Never "
+    "'correct' a real drug name: Metformin stays Metformin.\n"
+    "3. Keep the user's intent and question type unchanged. Do not answer "
+    "it, do not add detail they did not ask for, and do not make it "
+    "narrower than they made it.\n"
+    "4. If the question already stands on its own, return it unchanged — "
+    "a new topic is not a follow-up.\n"
+    "5. Return ONLY the rewritten question, with no explanation."
+)
+
+
+def _format_history(history: list) -> str:
+    """The tail of the conversation, compact enough to prepend to a prompt."""
+    recent = history[-HISTORY_TURNS:]
+    lines = []
+    for msg in recent:
+        role = "User" if isinstance(msg, HumanMessage) else "Assistant"
+        text = " ".join(str(msg.content).split())
+        if len(text) > HISTORY_CHARS:
+            text = text[:HISTORY_CHARS] + "…"
+        lines.append(f"{role}: {text}")
+    return "\n".join(lines)
+
+
+def rewrite_query(query: str, llm, history: list | None = None) -> str:
+    """
+    Normalises a question before it is embedded.
+
+    Always fixes medical typos. When `history` is non-empty it ALSO resolves
+    references against the conversation, so a follow-up becomes a question
+    that stands on its own:
+
+        "Asthama"            → "Asthma"
+        "diabetis symptons"  → "diabetes symptoms"
+        "Metformin"          → "Metformin"            (real drug, untouched)
+        "How is it treated?" → "How is glaucoma treated?"   (given context)
+
+    WHY THIS MATTERS MORE THAN IT LOOKS
+    -----------------------------------
+    Retrieval sees only this string. A pronoun carries no meaning to an
+    embedding model, so an unresolved follow-up does not merely retrieve
+    worse — it retrieves something unrelated and is then refused by the
+    similarity gate. Resolving the reference here is what makes the
+    conversation multi-turn at all.
+
+    With no history the prompt is byte-for-byte the old typo-only one, so
+    single-turn behaviour is unchanged.
     """
     # Latency switch: skip the extra LLM round-trip entirely when disabled.
     if not ENABLE_QUERY_REWRITE:
         return query
 
-    system_prompt = (
-        "You are a medical query corrector. Fix any spelling mistakes in the "
-        "following user question, especially medical terms, drug names, and "
-        "disease names. Return ONLY the corrected question with no explanation. "
-        "If it is already correct, return it as is. Do not answer the question."
-    )
+    if history:
+        system_prompt = FOLLOW_UP_PROMPT
+        user_content = (
+            f"Conversation so far:\n{_format_history(history)}\n\n"
+            f"Latest question: {query}"
+        )
+    else:
+        system_prompt = TYPO_ONLY_PROMPT
+        user_content = query
 
     try:
         # The corrected question is short — cap tokens so this helper call
         # stays fast and never rambles.
         response = llm.bind(max_completion_tokens=120).invoke([
             SystemMessage(content=system_prompt),
-            HumanMessage(content=query)
+            HumanMessage(content=user_content)
         ])
         corrected = response.content.strip()
+
+        # A model that ignores "return only the question" can hand back a
+        # paragraph, or nothing. Either would be embedded verbatim, so fall
+        # back to what the user actually typed.
+        if not corrected or len(corrected) > 300:
+            log.warning("Query rewrite returned an unusable string — using original.")
+            return query
 
         if corrected.lower() != query.lower():
             log.info(f"Query rewritten: '{query}' → '{corrected}'")
@@ -491,10 +596,12 @@ class HealthcareQAChain:
         """
         t0 = time.perf_counter()
 
-        # 0. LLM query rewrite — fix medical typos before embedding.
+        # 0. LLM query rewrite — fix medical typos AND resolve references to
+        #    earlier turns, so what reaches FAISS stands on its own.
         #    Uses the same Groq LLM with a tiny prompt — no extra API needed.
-        #    e.g. "Asthama symptons" → "Asthma symptoms"
-        query = rewrite_query(query, self.llm)
+        #    e.g. "Asthama symptons"  → "Asthma symptoms"
+        #         "How is it treated?" → "How is glaucoma treated?"
+        query = rewrite_query(query, self.llm, history)
         t_rewrite = time.perf_counter()
 
         # 1. One search: judge the query AND collect the documents.
