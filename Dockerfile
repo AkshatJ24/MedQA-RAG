@@ -34,8 +34,8 @@ ENV HOME=/home/user \
 # Installed as root so the packages land in the system site-packages and are
 # importable by any user. Copied on its own, before the source, so that editing
 # application code does not invalidate this layer and force a torch reinstall.
-COPY requirements-space.txt /tmp/requirements-space.txt
-RUN pip install --no-cache-dir -r /tmp/requirements-space.txt
+COPY requirements-serve.txt /tmp/requirements-serve.txt
+RUN pip install --no-cache-dir -r /tmp/requirements-serve.txt
 
 USER user
 WORKDIR /app
@@ -62,12 +62,18 @@ COPY --chown=user:user src/ /app/src/
 # fetching LFS objects gets ~130-byte pointer files instead of 85 MB of index,
 # and the app would fail at startup with an unhelpful deserialisation error.
 #
-# So: detect a pointer and fetch the real file instead. The source is the
-# Hugging Face Space, where this exact index already lives and is public. That
-# also avoids spending GitHub's 1 GB/month LFS bandwidth on every redeploy,
-# which a push-to-deploy host would otherwise burn through in about a dozen
-# builds. Uses urllib rather than curl so nothing extra is installed.
-ARG INDEX_URL=https://huggingface.co/spaces/iamAkshat/MedQA-RAG-assistant/resolve/main/src/data/faiss_index
+# So: detect a pointer and fetch the real file instead. The source is this
+# repository's own LFS storage. Note that raw.githubusercontent.com serves the
+# POINTER for an LFS-tracked file; media.githubusercontent.com/media/... is the
+# path that serves the real bytes.
+#
+# Cost: ~85 MB per build against GitHub's 1 GB/month LFS bandwidth, so roughly
+# a dozen builds a month. At the expected handful of deploys that is
+# comfortable, but a host that rebuilds on every push can exhaust it, and the
+# failure then looks like a broken build rather than a spent quota.
+#
+# Uses urllib rather than curl so nothing extra is installed.
+ARG INDEX_URL=https://media.githubusercontent.com/media/AkshatJ24/MedQA-RAG/main/src/data/faiss_index
 RUN python - "$INDEX_URL" <<'PY'
 import os, sys, urllib.request
 base = sys.argv[1].rstrip("/")

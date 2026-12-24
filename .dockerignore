@@ -1,7 +1,5 @@
 # Keeps the build context small and stops local-only material reaching the image.
 .git
-.github
-.hf
 ProjectGuide
 docs
 .env
@@ -11,18 +9,6 @@ __pycache__
 *.pyc
 .venv
 venv
-
-# DO NOT exclude app.py, src/app.py or .streamlit here.
-#
-# Hugging Face builds a Docker image internally even for a Streamlit Space,
-# and it honours this file when assembling the build context. Excluding the
-# Space's entry point made the running Space fail with
-#   "Invalid value: File does not exist: app.py"
-# while app.py was plainly present in the repository. Our own Dockerfile only
-# copies src/, and these files are a few tens of kilobytes, so excluding them
-# saved nothing worth that.
-
-# Scratch files, not referenced by either UI.
 
 # Evaluation inputs are not needed at runtime; the RESULTS under
 # src/data/eval_results are, because the dashboard reads them.

@@ -13,9 +13,9 @@ A retrieval-augmented generation system over the NIH MedQuAD corpus: structure-a
 ![Groq](https://img.shields.io/badge/Groq-gpt--oss--20b-F55036)
 ![LangChain](https://img.shields.io/badge/LangChain-LCEL-1C3C3C)
 
-**[Live demo](https://medqa-rag.onrender.com/)** · [Streamlit version](https://huggingface.co/spaces/iamAkshat/MedQA-RAG-assistant) · [How it works](#how-it-works) · [Results](#results) · [Limitations](#design-decisions-and-limitations)
+**[Live demo](https://medqa-rag.onrender.com/)** · [How it works](#how-it-works) · [Results](#results) · [Limitations](#design-decisions-and-limitations)
 
-<sub>The live demo is the FastAPI interface shown below, running as a container on a free tier that sleeps after 15 minutes idle — the first visit wakes it. A Hugging Face Space still serves the original Streamlit UI from the same pipeline in <code>src/chain.py</code>. The demo is limited to 40 questions a day in total, because the Groq free tier allows 100 calls and each question costs two.</sub>
+<sub>The live demo runs as a container on a free tier that sleeps after 15 minutes idle, so the first visit takes a moment to wake it. It is capped at 40 questions a day in total, because the Groq free tier allows 100 calls and each question costs two.</sub>
 
 ![MedQA answering a question with its retrieved NIH records](docs/screenshots/answer-with-sources.jpg)
 
@@ -185,10 +185,7 @@ python ingestion.py
 python -m uvicorn api:app --port 8000
 #    → http://127.0.0.1:8000/   ·   docs at /docs
 
-# 4. Or the original Streamlit UI
-streamlit run app.py
-
-# 5. Evaluation (costs Groq quota)
+# 4. Evaluation (costs Groq quota)
 python eval.py --sample-size 10   # quick
 python eval.py --sample-size 50   # full
 ```
@@ -207,9 +204,10 @@ The port is read from `$PORT` at run time and defaults to 7860, so the same imag
 | Part | Platform | Notes |
 |---|---|---|
 | **FastAPI UI** | **Render** — [medqa-rag.onrender.com](https://medqa-rag.onrender.com/) | Docker blueprint in `render.yaml`, built from the root `Dockerfile`. Free tier: 512 MB, sleeps after 15 min idle. `GROQ_API_KEY` is `sync: false`, so it is set in the dashboard and never committed |
-| Streamlit UI | **Hugging Face** — [MedQA-RAG-assistant](https://huggingface.co/spaces/iamAkshat/MedQA-RAG-assistant) | Synced from GitHub by a workflow that injects the Space front-matter rather than keeping a second README |
 
-A GitHub Actions workflow mirrors `main` to the Space on every push, injecting the Space front-matter rather than keeping a second copy of the README. Docker and Gradio SDKs on a free Hugging Face Space require PRO, which is why the Space still runs Streamlit.
+Render rebuilds on every push to `main`. The FAISS index is tracked in git-LFS, and the build falls back to downloading it from this repository's LFS storage if the host clones without fetching LFS objects — about 85 MB per build against GitHub's 1 GB/month allowance, which is comfortable at a handful of deploys a month.
+
+This project previously also ran on a Hugging Face Space serving a Streamlit UI. That was retired once the container became the deployed demo: Docker and Gradio SDKs need PRO on a free Space, so it could only ever serve the older interface, and maintaining two front-ends over one pipeline cost more than the second demo was worth. The Streamlit UI remains in git history.
 
 ### Why ONNX instead of PyTorch
 
@@ -242,23 +240,19 @@ Concurrency barely moves the number because memory is dominated by the loaded in
 │   ├── chain.py            # RAG pipeline — rewrite, search + gate, generation
 │   ├── api.py              # FastAPI backend (REST + SSE + eval endpoints)
 │   ├── ratelimit.py        # Per-client window + global daily budget
-│   ├── app.py              # Streamlit UI (what the Space serves)
 │   ├── eval.py             # RAGAS A/B evaluation
 │   ├── static/             # Web frontend — index.html, styles.css, app.js
 │   └── data/
 │       ├── faiss_index/    # 40,623 chunks (git-LFS)
 │       └── eval_results/   # Timestamped CSV + JSON runs
-├── app.py                  # Space entry point — a shim that runs src/app.py
 ├── Dockerfile              # Serving image; honours $PORT, recovers LFS pointers
 ├── render.yaml             # Render free-tier blueprint
-├── requirements.txt        # Full set — build, evaluate, both UIs
-├── requirements-space.txt  # Serving subset used by the image
-├── .hf/                    # Space front-matter + injector
-├── .github/workflows/      # GitHub → Space sync
+├── requirements.txt        # Full set — serve, build the index, evaluate
+├── requirements-serve.txt  # Serving subset used by the image
 └── docs/screenshots/
 ```
 
-`requirements-space.txt` is the serving subset. Streamlit, RAGAS, `datasets` and pandas are needed to run the old UI, build the index and score the evaluation, but not to answer a question — so anything used only for building is imported inside the function that needs it, and the image leaves it out.
+`requirements-serve.txt` is the serving subset. RAGAS, `datasets` and pandas are needed to build the index and score the evaluation, but not to answer a question — so anything used only for building is imported inside the function that needs it, and the image leaves it out.
 
 ## Design decisions and limitations
 
@@ -288,7 +282,6 @@ Stated plainly, because they are the interesting part of the project.
 - [ ] A pytest suite and CI, replacing the hand-run verification scripts
 - [ ] `context_precision` and `answer_correctness`, once quota allows
 - [ ] Retry with back-off around the Groq client
-- [ ] Retire the Streamlit UI once the FastAPI container is the deployed demo
 
 ## Dataset
 

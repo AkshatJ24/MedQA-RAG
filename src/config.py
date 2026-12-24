@@ -4,20 +4,16 @@ import os
 
 
 def get_groq_api_key() -> str:
-    """Return the Groq API key from environment variables or Streamlit secrets."""
+    """Return the Groq API key from the environment.
+
+    Previously this also fell back to Streamlit secrets, for the Hugging Face
+    Space. The Space is retired, so the environment is the only source: a .env
+    file locally, or the host's secret store when deployed.
+    """
     api_key = os.getenv("GROQ_API_KEY")
-    if api_key:
-        return api_key
-
-    try:
-        import streamlit as st
-
-        secrets = getattr(st, "secrets", {})
-        if isinstance(secrets, dict):
-            api_key = secrets.get("GROQ_API_KEY")
-            if api_key:
-                return api_key
-    except Exception:
-        pass
-
-    raise ValueError("GROQ_API_KEY not found. Set it as an environment variable or Streamlit secret.")
+    if not api_key:
+        raise ValueError(
+            "GROQ_API_KEY not found. Set it in .env for local runs, "
+            "or as an environment variable on the host."
+        )
+    return api_key
