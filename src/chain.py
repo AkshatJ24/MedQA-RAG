@@ -10,7 +10,11 @@ Features:
 
 import os
 import time
+import asyncio
 import logging
+from dataclasses import dataclass, field
+from typing import Any
+
 from dotenv import load_dotenv
 
 from langchain_openai import ChatOpenAI
@@ -19,7 +23,7 @@ from langchain_core.messages import HumanMessage, AIMessage, SystemMessage
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.runnables import RunnablePassthrough, RunnableLambda
 
-from ingestion import get_vectorstore, get_filtered_retriever
+from ingestion import get_vectorstore
 from config import get_groq_api_key
 
 load_dotenv()
@@ -32,6 +36,21 @@ log = logging.getLogger(__name__)
 SIMILARITY_THRESHOLD = 0.70   # below this score → trigger fallback
 TOP_K               = 5       # number of chunks to retrieve
 
+# ── Retrieval shape ──────────────────────────────────────────
+# The detected qtype is a PREFERENCE, not a filter. It used to be a hard
+# metadata filter, which quietly broke short, natural questions:
+# "Dengue symptoms" filtered retrieval to qtype='symptoms', and MedQuAD files
+# the readable dengue symptom list under qtype='information' — so the one
+# chunk that answered the question was excluded, and the model was handed
+# La Crosse encephalitis, Q Fever and a 72-character chunk that was a bare
+# question. It refused, correctly. See ProjectGuide §15.
+#
+# Measured over 15 natural queries when this changed:
+#   on-topic chunks 56/75 → 73/75,  usable chunks 54/75 → 64/75,
+#   queries with nothing on-topic at all 1 → 0.
+CANDIDATE_POOL = TOP_K * 4    # search this many, then re-rank down to TOP_K
+QTYPE_BOOST    = 0.05         # cosine bonus for a chunk of the detected qtype
+
 # ── Latency / generation tuning ──────────────────────────────
 # gpt-oss-20b is a *reasoning* model: higher effort = more hidden
 # "thinking" tokens before the answer = slower. For grounded extraction
@@ -41,8 +60,24 @@ MAX_COMPLETION_TOKENS = 1024   # FAQ answers are short; caps worst-case latency
 GENERATION_TEMPERATURE = 0.3   # lower = settles faster + more faithful to context
 
 # The pre-retrieval typo-fix (rewrite_query) adds a second, serial LLM
-# round-trip to EVERY query. Set to False for the lowest possible latency
-# (retrieval is fairly robust to minor typos on its own).
+# round-trip to EVERY query — ~0.46s of the prelude, measured.
+#
+# MEASURED 2026-12-24. Turning it off is NOT free, and the old comment here
+# ("retrieval is fairly robust to minor typos on its own") was simply wrong.
+# Against three typo'd questions — "What are the symtoms of asthama?",
+# "How is diabetis treted?", "How can I prevnt Type 2 Diabetis?" — raw-text
+# retrieval scored below the 0.70 gate and ALL THREE were refused as
+# insufficient evidence. With the rewrite on, all three answered correctly.
+# MiniLM embeddings do not absorb these misspellings.
+#
+#   False  → fastest prelude (~0.02s), but typo'd questions get refused.
+#   True   → ~0.46s slower on every query, typos handled.   ← CHOSEN
+#   Better → rewrite ONLY on gate failure: clean queries pay nothing, typo'd
+#            ones pay once and still get answered. See
+#            ProjectGuide/WEB_PORT_MIGRATION_PLAN.md §7.3.
+#
+# Decision 2026-12-24: correctness over latency. Refusing a misspelled
+# medical question is a worse failure than answering it 0.46s later.
 ENABLE_QUERY_REWRITE  = True
 
 FALLBACK_RESPONSE = (
@@ -125,13 +160,13 @@ def detect_qtype(query: str) -> str | None:
 
 
 # ─────────────────────────────────────────────
-# SIMILARITY GATE
-# Checks if retrieved docs are relevant enough
-# before passing them to Gemini
+# RETRIEVAL + SIMILARITY GATE
+# One search decides whether the evidence is good
+# enough AND which chunks go to the LLM.
 # ─────────────────────────────────────────────
-def is_context_reliable(vectorstore, query: str) -> tuple[str, list]:
+def retrieve_and_gate(vectorstore, query: str, qtype: str | None = None) -> tuple[str, list]:
     """
-    Runs a similarity search and classifies the query into 3 states:
+    ONE search that both judges the query and returns the documents used.
 
     Returns ("reliable", docs)   — score ≥ 0.70 → answer the question
     Returns ("insufficient", []) — score 0.35–0.69 → medical but missing data
@@ -147,27 +182,52 @@ def is_context_reliable(vectorstore, query: str) -> tuple[str, list]:
     Note on FAISS scores:
         FAISS L2 distance with normalize_embeddings=True → range [0, 2]
         cos_sim = 1 - (l2_distance / 2)
-    """
-    results = vectorstore.similarity_search_with_score(query, k=TOP_K)
 
-    if not results:
+    WHY THE SEARCH AND THE GATE ARE THE SAME CALL
+    ---------------------------------------------
+    They used to be two searches with different rules: the gate searched
+    unfiltered, then retrieval searched again with a hard qtype filter. The
+    gate could therefore approve a document the retriever went on to discard,
+    so "the evidence is reliable" was a statement about text the model never
+    saw. `best_doc` below is pinned into the result for exactly this reason —
+    the document the verdict rests on is always one the model is given.
+    """
+    pool = vectorstore.similarity_search_with_score(query, k=CANDIDATE_POOL)
+
+    if not pool:
         return "out_of_domain", []
 
-    top_score = results[0][1]
-    cos_sim   = 1 - (top_score / 2)
+    scored  = [(doc, 1 - (l2 / 2)) for doc, l2 in pool]
+    best_doc, best_cos = max(scored, key=lambda pair: pair[1])
 
-    log.info(f"Top similarity score: {cos_sim:.4f} (threshold: {SIMILARITY_THRESHOLD})")
+    log.info(f"Top similarity score: {best_cos:.4f} (threshold: {SIMILARITY_THRESHOLD})")
 
-    if cos_sim >= SIMILARITY_THRESHOLD:
-        docs = [doc for doc, _ in results]
-        return "reliable", docs
+    if best_cos < OUT_OF_DOMAIN_THRESHOLD:
+        log.warning(f"Score {best_cos:.4f} — out of domain query detected.")
+        return "out_of_domain", []
 
-    if cos_sim >= OUT_OF_DOMAIN_THRESHOLD:
-        log.warning(f"Score {cos_sim:.4f} — medical query, insufficient context.")
+    if best_cos < SIMILARITY_THRESHOLD:
+        log.warning(f"Score {best_cos:.4f} — medical query, insufficient context.")
         return "insufficient", []
 
-    log.warning(f"Score {cos_sim:.4f} — out of domain query detected.")
-    return "out_of_domain", []
+    # qtype nudges the ranking; it can no longer exclude anything.
+    def rank(pair):
+        doc, cos = pair
+        matches = qtype is not None and doc.metadata.get("qtype") == qtype
+        return cos + (QTYPE_BOOST if matches else 0.0)
+
+    docs = [doc for doc, _ in sorted(scored, key=rank, reverse=True)[:TOP_K]]
+
+    # Keep the promise made above, in the rare case the boost displaces it.
+    if all(doc is not best_doc for doc in docs):
+        docs = [best_doc] + docs[:TOP_K - 1]
+
+    return "reliable", docs
+
+
+def is_context_reliable(vectorstore, query: str) -> tuple[str, list]:
+    """Backwards-compatible wrapper. Prefer retrieve_and_gate()."""
+    return retrieve_and_gate(vectorstore, query)
 
 
 # ─────────────────────────────────────────────
@@ -240,6 +300,61 @@ def rewrite_query(query: str, llm) -> str:
 
 
 # ─────────────────────────────────────────────
+@dataclass
+class _Prepared:
+    """
+    Results of the pipeline prelude, handed from _prepare() to whichever
+    generation path runs next — blocking ask() or streaming astream_ask().
+
+    Keeping this in one place is what stops the two paths from drifting
+    apart: both get the same rewrite, the same gate decision, the same
+    retrieved documents and the same assembled chain.
+    """
+    query: str                      # after the typo rewrite
+    history: list
+    t0: float
+    t_rewrite: float
+    # Retrieval and the gate are one FAISS call now, so they are one
+    # measurement — there is no separate "retrieve" phase left to time.
+    t_search: float
+    refusal: dict | None = None     # a complete response, if the gate declined
+    rag_chain: Any = None
+    docs: list = field(default_factory=list)
+
+    def refusal_timings(self) -> dict:
+        return {
+            "rewrite": round(self.t_rewrite - self.t0, 3),
+            "search":  round(self.t_search - self.t_rewrite, 3),
+            "total":   round(self.t_search - self.t0, 3),
+        }
+
+    def full_timings(self, t_gen: float) -> dict:
+        return {
+            "rewrite":  round(self.t_rewrite - self.t0, 3),
+            "search":   round(self.t_search - self.t_rewrite, 3),
+            "generate": round(t_gen - self.t_search, 3),
+            "total":    round(t_gen - self.t0, 3),
+        }
+
+    def sources(self) -> list[dict]:
+        """Source attribution from the already-retrieved documents."""
+        return [
+            {
+                "original_question": d.metadata.get("question", "N/A"),
+                "qtype":             d.metadata.get("qtype", "N/A"),
+                "source":            d.metadata.get("source", "N/A"),
+            }
+            for d in self.docs
+        ]
+
+    def record(self, answer: str) -> list:
+        """This turn appended — a NEW list, never mutating the caller's."""
+        return self.history + [
+            HumanMessage(content=self.query),
+            AIMessage(content=answer),
+        ]
+
+
 class HealthcareQAChain:
     def __init__(self):
         log.info("Initializing HealthcareQAChain...")
@@ -250,137 +365,207 @@ class HealthcareQAChain:
         self.chat_history: list = []
         log.info("Chain ready.")
 
-    def ask(self, query: str) -> dict:
+    def ask(self, query: str, history: list | None = None) -> dict:
         """
         Main entry point. Pass a user question, get back:
         {
             "answer":   str,
             "sources":  list[dict],   # [{question, qtype, source}]
-            "fallback": bool          # True if zero-guessing policy triggered
+            "fallback": bool,         # True if zero-guessing policy triggered
+            "history":  list,         # conversation so far, incl. this turn
+            "timings":  dict          # per-stage seconds (same data as the
+                                      # [timing] log line; refusal paths omit
+                                      # 'retrieve'/'generate' since no
+                                      # generation call was made)
         }
+
+        `history` is the conversation as a list of HumanMessage / AIMessage.
+
+        Any caller that serves more than one user MUST pass its own list.
+        That includes Streamlit via @st.cache_resource, which hands the SAME
+        chain object to every browser session — relying on the instance
+        buffer there means every user shares, and leaks, one conversation.
+
+        When omitted, the per-instance buffer is used, so single-user callers
+        (the CLI block below, eval.py) keep working unchanged.
+
+        See astream_ask() for the token-streaming counterpart.
+        """
+        own_buffer = history is None
+        history = self.chat_history if own_buffer else history
+
+        prep = self._prepare(query, history)
+        if prep.refusal is not None:
+            return prep.refusal
+
+        answer = prep.rag_chain.invoke(prep.query)
+        t_gen = time.perf_counter()
+        if not answer:
+            answer = FALLBACK_RESPONSE
+
+        timings = prep.full_timings(t_gen)
+        log.info(
+            f"[timing] rewrite={timings['rewrite']:.2f}s "
+            f"search={timings['search']:.2f}s "
+            f"generate={timings['generate']:.2f}s "
+            f"total={timings['total']:.2f}s"
+        )
+
+        new_history = prep.record(answer)
+        if own_buffer:
+            self.chat_history = new_history
+
+        return {
+            "answer":        answer,
+            "sources":       prep.sources(),
+            "fallback":      False,
+            "fallback_type": None,
+            "history":       new_history,
+            "timings":       timings,
+        }
+
+    async def astream_ask(self, query: str, history: list | None = None):
+        """
+        Streaming counterpart to ask(). An async generator yielding events:
+
+            {"type": "refusal", ...}          gate declined; no tokens follow
+            {"type": "sources", "sources": …} sent BEFORE the first token
+            {"type": "token",   "text": str}  one chunk of the answer
+            {"type": "done",    ...}          final answer, history, timings
+
+        Only generation is streamed. The prelude (typo rewrite, reliability
+        gate, retrieval) is blocking, so it runs in a worker thread to keep
+        the event loop free for other requests.
+
+        Note the event ordering: the retrieved documents are known before
+        the first token exists, so the UI can render citations while the
+        answer is still arriving.
+        """
+        own_buffer = history is None
+        history = self.chat_history if own_buffer else history
+
+        prep = await asyncio.to_thread(self._prepare, query, history)
+        if prep.refusal is not None:
+            yield {"type": "refusal", **prep.refusal}
+            return
+
+        yield {"type": "sources", "sources": prep.sources()}
+
+        pieces: list[str] = []
+        async for piece in prep.rag_chain.astream(prep.query):
+            if piece:
+                pieces.append(piece)
+                yield {"type": "token", "text": piece}
+
+        t_gen = time.perf_counter()
+        answer = "".join(pieces) or FALLBACK_RESPONSE
+
+        timings = prep.full_timings(t_gen)
+        log.info(
+            f"[timing] rewrite={timings['rewrite']:.2f}s "
+            f"search={timings['search']:.2f}s "
+            f"generate={timings['generate']:.2f}s "
+            f"total={timings['total']:.2f}s  (streamed)"
+        )
+
+        new_history = prep.record(answer)
+        if own_buffer:
+            self.chat_history = new_history
+
+        yield {
+            "type":          "done",
+            "answer":        answer,
+            "fallback":      False,
+            "fallback_type": None,
+            "history":       new_history,
+            "timings":       timings,
+        }
+
+    def _prepare(self, query: str, history: list) -> _Prepared:
+        """
+        Shared pipeline prelude for ask() and astream_ask():
+        typo rewrite → reliability gate → retrieval → LCEL chain assembly.
+
+        Every step here blocks (two Groq round-trips plus a FAISS search),
+        so async callers must run it off the event loop.
         """
         t0 = time.perf_counter()
 
-        # 0. LLM query rewrite — fix medical typos before embedding
-        #    Uses the same Groq LLM with a tiny prompt — no extra API needed
+        # 0. LLM query rewrite — fix medical typos before embedding.
+        #    Uses the same Groq LLM with a tiny prompt — no extra API needed.
         #    e.g. "Asthama symptons" → "Asthma symptoms"
         query = rewrite_query(query, self.llm)
         t_rewrite = time.perf_counter()
 
-        # 1. Check context reliability — returns one of three states:
-        #    "reliable"     → proceed to generation
-        #    "insufficient" → medical query but not in our dataset
-        #    "out_of_domain"→ not a medical query at all
-        status, docs = is_context_reliable(self.vectorstore, query)
-        t_gate = time.perf_counter()
+        # 1. One search: judge the query AND collect the documents.
+        #    "reliable"      → proceed to generation, with `docs`
+        #    "insufficient"  → medical query but not in our dataset
+        #    "out_of_domain" → not a medical query at all
+        #
+        #    These used to be two separate searches, which let the gate
+        #    approve evidence the retriever then dropped. See the note on
+        #    retrieve_and_gate().
+        status, docs = retrieve_and_gate(
+            self.vectorstore, query, qtype=detect_qtype(query)
+        )
+        t_search = time.perf_counter()
 
-        if status == "out_of_domain":
-            log.info(
-                f"[timing] rewrite={t_rewrite - t0:.2f}s "
-                f"gate={t_gate - t_rewrite:.2f}s "
-                f"total={t_gate - t0:.2f}s  (out_of_domain — no generation call)"
-            )
-            return {
-                "answer":   OUT_OF_DOMAIN_RESPONSE,
-                "sources":  [],
-                "fallback": True,
-                "fallback_type": "out_of_domain",
-            }
-
-        if status == "insufficient":
-            log.info(
-                f"[timing] rewrite={t_rewrite - t0:.2f}s "
-                f"gate={t_gate - t_rewrite:.2f}s "
-                f"total={t_gate - t0:.2f}s  (insufficient — no generation call)"
-            )
-            return {
-                "answer":   FALLBACK_RESPONSE,
-                "sources":  [],
-                "fallback": True,
-                "fallback_type": "insufficient",
-            }
-
-        # 2. Detect qtype and get appropriate retriever
-        qtype     = detect_qtype(query)
-        retriever = get_filtered_retriever(
-            self.vectorstore,
-            qtype_filter=qtype,
-            k=TOP_K
+        prep = _Prepared(
+            query=query, history=history,
+            t0=t0, t_rewrite=t_rewrite, t_search=t_search,
         )
 
-        # 3. Build pure LCEL chain using only langchain_core
-        #
-        #  How the pipe works step by step:
+        if status in ("out_of_domain", "insufficient"):
+            log.info(
+                f"[timing] rewrite={t_rewrite - t0:.2f}s "
+                f"search={t_search - t_rewrite:.2f}s "
+                f"total={t_search - t0:.2f}s  ({status} — no generation call)"
+            )
+            prep.refusal = {
+                "answer": (OUT_OF_DOMAIN_RESPONSE if status == "out_of_domain"
+                           else FALLBACK_RESPONSE),
+                "sources":       [],
+                "fallback":      True,
+                "fallback_type": status,
+                # Refusals are deliberately NOT recorded, so they never
+                # pollute the context of later turns.
+                "history":       history,
+                "timings":       prep.refusal_timings(),
+            }
+            return prep
+
+        # 2. The documents are already in hand, from the same search that
+        #    cleared the gate. They serve as both context text and source
+        #    attribution.
+        prep.docs = docs
+
+        # 3. Pure LCEL chain, langchain_core only:
         #
         #  Input dict
-        #    │
-        #    ├─ "context"      ← retriever fetches docs → format_docs joins them
+        #    ├─ "context"      ← retrieved chunks, joined into one string
         #    ├─ "input"        ← user query passed through unchanged
         #    └─ "chat_history" ← message list passed through unchanged
-        #    │
         #    ▼
-        #  prompt   (ChatPromptTemplate fills system + history + human slots)
+        #  prompt  (fills system + history + human slots)
         #    ▼
-        #  self.llm (Gemini generates the answer)
+        #  self.llm  (GPT-OSS-20B via Groq generates the answer)
         #    ▼
-        #  StrOutputParser (extracts plain string from AIMessage)
-
-        def format_docs(docs):
-            """Joins retrieved chunk texts into one context string."""
-            return "\n\n".join(doc.page_content for doc in docs)
-
-        # We need docs for both context text AND source attribution later,
-        # so retrieve once and store in a shared variable
-        retrieved_docs = retriever.invoke(query)
-        t_retrieve = time.perf_counter()
-
-        rag_chain = (
+        #  StrOutputParser  (plain string out; streams chunk-by-chunk
+        #                    when driven with .astream())
+        docs = prep.docs
+        prep.rag_chain = (
             {
-                "context":      RunnableLambda(lambda _: format_docs(retrieved_docs)),
+                "context": RunnableLambda(
+                    lambda _: "\n\n".join(d.page_content for d in docs)
+                ),
                 "input":        RunnablePassthrough(),
-                "chat_history": RunnableLambda(lambda _: self.chat_history),
+                "chat_history": RunnableLambda(lambda _: history),
             }
             | prompt
             | self.llm
             | StrOutputParser()
         )
-
-        # 4. Run
-        answer = rag_chain.invoke(query)
-        t_gen = time.perf_counter()
-        if not answer:
-            answer = FALLBACK_RESPONSE
-
-        # Per-query latency breakdown (shows in the terminal running the app)
-        log.info(
-            f"[timing] rewrite={t_rewrite - t0:.2f}s "
-            f"gate={t_gate - t_rewrite:.2f}s "
-            f"retrieve={t_retrieve - t_gate:.2f}s "
-            f"generate={t_gen - t_retrieve:.2f}s "
-            f"total={t_gen - t0:.2f}s"
-        )
-
-        # 5. Update memory with this turn
-        self.chat_history.append(HumanMessage(content=query))
-        self.chat_history.append(AIMessage(content=answer))
-
-        # 6. Extract source attribution from already-retrieved docs
-        source_docs = retrieved_docs
-        sources = [
-            {
-                "original_question": doc.metadata.get("question", "N/A"),
-                "qtype":             doc.metadata.get("qtype", "N/A"),
-                "source":            doc.metadata.get("source", "N/A"),
-            }
-            for doc in source_docs
-        ]
-
-        return {
-            "answer":        answer,
-            "sources":       sources,
-            "fallback":      False,
-            "fallback_type": None,
-        }
+        return prep
 
     def reset_memory(self):
         """Clears conversation history. Call this to start a fresh session."""

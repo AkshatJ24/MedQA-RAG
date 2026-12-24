@@ -42,6 +42,11 @@ st.set_page_config(
 # ─────────────────────────────────────────────
 if "chain"        not in st.session_state: st.session_state.chain        = None
 if "chat_history" not in st.session_state: st.session_state.chat_history = []
+# Per-session LLM memory (list of Human/AIMessage). This MUST live in
+# session_state and not on the chain: @st.cache_resource hands the SAME chain
+# object to every browser session, so a buffer held on the chain leaks one
+# user's conversation into another user's prompt context.
+if "llm_history"  not in st.session_state: st.session_state.llm_history  = []
 if "last_sources" not in st.session_state: st.session_state.last_sources = []
 if "chain_loaded" not in st.session_state: st.session_state.chain_loaded = False
 if "active_tab"   not in st.session_state: st.session_state.active_tab   = "chat"
@@ -973,9 +978,11 @@ with st.sidebar:
     st.markdown("<div class='sidebar-section-title'>Conversation Controls</div>", unsafe_allow_html=True)
     if st.button("🔄  Clear Conversation", use_container_width=True):
         st.session_state.chat_history = []
+        st.session_state.llm_history  = []
         st.session_state.last_sources = []
-        if st.session_state.chain:
-            st.session_state.chain.reset_memory()
+        # Deliberately NO chain.reset_memory() here. The chain is shared across
+        # all sessions (@st.cache_resource), so clearing its buffer would wipe
+        # every other active user's conversation as well.
         st.rerun()
 
     st.markdown("---")
@@ -1105,7 +1112,10 @@ if st.session_state.active_tab == "chat":
             for i, sug in enumerate(suggestions):
                 if s_cols[i % 2].button(sug, key=f"empty_sug_{i}", use_container_width=True):
                     with st.spinner("Retrieving verified NIH documentation..."):
-                        result = st.session_state.chain.ask(sug)
+                        result = st.session_state.chain.ask(
+                            sug, history=st.session_state.llm_history
+                        )
+                    st.session_state.llm_history = result["history"]
                     st.session_state.chat_history.append({
                         "question":      sug,
                         "answer":        result["answer"],
@@ -1212,7 +1222,10 @@ if st.session_state.active_tab == "chat":
             for i, (label, query) in enumerate(quick_suggs):
                 if q_cols[i].button(label, key=f"quick_sug_{i}", use_container_width=True, help=query):
                     with st.spinner("Retrieving verified NIH documentation..."):
-                        result = st.session_state.chain.ask(query)
+                        result = st.session_state.chain.ask(
+                            query, history=st.session_state.llm_history
+                        )
+                    st.session_state.llm_history = result["history"]
                     st.session_state.chat_history.append({
                         "question":      query,
                         "answer":        result["answer"],
@@ -1226,7 +1239,10 @@ if st.session_state.active_tab == "chat":
         # Handle user submission
         if submitted and user_input.strip():
             with st.spinner("Searching verified NIH medical database..."):
-                result = st.session_state.chain.ask(user_input.strip())
+                result = st.session_state.chain.ask(
+                    user_input.strip(), history=st.session_state.llm_history
+                )
+            st.session_state.llm_history = result["history"]
             st.session_state.chat_history.append({
                 "question":      user_input.strip(),
                 "answer":        result["answer"],

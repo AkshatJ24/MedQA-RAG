@@ -14,3 +14,7 @@ ragas
 openai
 google-generativeai
 markdown
+
+# Web API backend (Stage 1 of the Streamlit → web migration)
+fastapi
+uvicorn[standard]
