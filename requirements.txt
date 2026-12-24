@@ -5,7 +5,7 @@ langchain-huggingface
 langchain-openai
 langchain-text-splitters
 faiss-cpu
-sentence-transformers
+fastembed                 # ONNX embeddings; replaced sentence-transformers
 datasets
 pandas
 python-dotenv

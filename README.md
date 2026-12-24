@@ -109,7 +109,7 @@ Refusals short-circuit at ② and never reach the LLM, so a refused query costs 
 | Language | Python 3.13 |
 | Orchestration | LangChain (LCEL) |
 | LLM | GPT-OSS 20B (`openai/gpt-oss-20b`) via Groq |
-| Embeddings | `all-MiniLM-L6-v2` (local, 384-dim, normalized) |
+| Embeddings | `all-MiniLM-L6-v2` via ONNX Runtime (local, 384-dim, normalized) |
 | Vector store | FAISS (CPU, flat index) — 40,623 chunks |
 | Web backend | FastAPI + Uvicorn, with SSE token streaming |
 | Web frontend | Vanilla HTML / CSS / JS, no build step |
@@ -228,6 +228,44 @@ Hugging Face looks for `app.py` in the repository root, so that file adds `src/`
 
 ---
 
+## 🐳 Container
+
+The app ships as a container (`Dockerfile`) serving FastAPI on port 7860.
+
+```bash
+docker build -t medqa .
+docker run --rm -p 7860:7860 --env-file .env medqa
+```
+
+`requirements-space.txt` is the serving subset — Streamlit, RAGAS, `datasets`
+and pandas are needed to run the old UI, build the index and score the
+evaluation, but not to answer a question. Anything used only for building is
+imported inside the function that needs it, so the image can leave it out.
+
+### Why ONNX instead of PyTorch
+
+The encoder is `all-MiniLM-L6-v2` either way; only the runtime changed.
+PyTorch accounted for most of the image and most of its memory while only ever
+running one small model on CPU.
+
+| | sentence-transformers | ONNX Runtime |
+|---|---|---|
+| Image size | 2.84 GB | **1.11 GB** |
+| Memory, serving | 561 MiB | **360 MiB** |
+| Cold start to healthy | ~40 s | **2.3 s** |
+| Search (embed + FAISS) | ~0.030 s | **0.0057 s** |
+
+The existing index did **not** need rebuilding. The two encoders agree to
+within 1.5e-07 per component; across a sample of real queries the top-5
+documents were identical, the largest similarity difference was 1.2e-07, and
+no gate verdict changed — so the 0.68 threshold and the stored evaluation
+remain valid.
+
+The 360 MiB figure matters for hosting: it fits inside a 512 MB tier, which
+the PyTorch build did not.
+
+---
+
 ## ⚠️ Known Limitations
 
 Stated plainly, because they are the interesting part of the project.
@@ -244,9 +282,9 @@ Stated plainly, because they are the interesting part of the project.
 - **The gate measures relevance, not urgency.** *"Is my chest pain right now a heart attack"* scores 0.8232 and is answered as an FAQ. Nothing distinguishes "explain this condition" from "I need help now".
 - **The benchmark cannot measure natural queries**, as described above.
 - **Vocabulary gaps.** The corpus says "High Blood Pressure"; *"How is hypertension treated?"* scores 0.6184 and is refused, while *"high blood pressure treatment"* scores 0.7300.
-- **No rate limiting** on the API — do not expose it publicly as-is.
-- **No automated test suite or CI.**
-- **No retry/back-off** around Groq on the chat path; the free tier allows 100 requests/day.
+- **No automated test suite or CI.** Changes are verified by scripts run against a live server, not by anything that runs on every push.
+- **No retry/back-off** around Groq. A 429 is reported as a readable 503 with `Retry-After` rather than retried, so a burst is refused rather than queued. The free tier allows 100 requests/day and each question costs two calls, so the ceiling is roughly 50 questions a day for all visitors combined.
+- **Rate limiting is per-process and in-memory.** It is correct for the single-worker container, but running more than one worker would give each its own counters and multiply the effective limits. The per-client limit is keyed on `X-Forwarded-For`, which a caller controls — the global daily budget is the part that actually protects the quota.
 
 ---
 
