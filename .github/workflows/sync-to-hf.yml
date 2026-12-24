@@ -1,0 +1,61 @@
+name: Sync to Hugging Face Space
+
+# GitHub is the source of truth. This mirrors main to the Space, injecting the
+# YAML front-matter the Space needs but GitHub renders as a table.
+#
+# Requires one repository secret:
+#   HF_TOKEN — a Hugging Face access token with WRITE scope.
+#   Create at https://huggingface.co/settings/tokens, then add under
+#   GitHub → Settings → Secrets and variables → Actions → New repository secret.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  # Never let two syncs force-push the Space at the same time.
+  group: sync-to-hf
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          # The 85 MB FAISS index is in Git LFS and already present on the
+          # Space. Checking out pointers keeps this well inside GitHub's
+          # 1 GB/month LFS bandwidth; the objects are only uploaded when the
+          # index itself changes.
+          lfs: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Inject the Space front matter
+        run: |
+          python .hf/apply_header.py
+          python .hf/apply_header.py --check
+
+      - name: Push to the Space
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          SPACE: iamAkshat/MedQA-RAG-assistant
+        run: |
+          if [ -z "$HF_TOKEN" ]; then
+            echo "HF_TOKEN is not set — add it as a repository secret." >&2
+            exit 1
+          fi
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add README.md
+          git commit -m "chore: sync from GitHub ${GITHUB_SHA::7} (Space header injected)"
+          # Force is required by design: the Space's history is this repo's
+          # history plus one injected-README commit, regenerated every sync,
+          # so it can never fast-forward from the previous run.
+          git push --force "https://user:$HF_TOKEN@huggingface.co/spaces/$SPACE" HEAD:main
