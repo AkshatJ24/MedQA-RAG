@@ -24,6 +24,10 @@ langchain-text-splitters
 faiss-cpu
 
 # Embeddings. Pulls torch and transformers — by far the largest component.
+# The Dockerfile installs the CPU-only torch build from PyTorch's own index
+# BEFORE this file, so that pip does not pull the multi-gigabyte CUDA wheel
+# to satisfy this line. Installing from this file alone on a CPU host will
+# fetch the CUDA build — use the Dockerfile's ordering.
 sentence-transformers
 
 # ChatOpenAI talks to Groq through its OpenAI-compatible endpoint; `openai`

@@ -23,6 +23,19 @@ RUN useradd --create-home --uid 1000 user
 ENV HOME=/home/user \
     HF_HOME=/home/user/.cache/huggingface
 
+# torch MUST come from the CPU index, and it must come first.
+#
+# The default PyPI wheel bundles the whole CUDA runtime: torch itself is
+# 547 MB, nvidia-cublas another 405 MB, and the remaining nvidia-* packages
+# push the total past 2 GB. A Space on cpu-basic hardware has no GPU, so all
+# of it is dead weight that slows every build and bloats the image. The CPU
+# build is a fraction of the size.
+#
+# Installed BEFORE requirements-space.txt so that when sentence-transformers
+# asks for torch, pip already has a satisfying version and does not reach for
+# the CUDA wheel.
+RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch
+
 # Installed as root so the packages land in the system site-packages and are
 # importable by any user. Copied on its own, before the source, so that editing
 # application code does not invalidate this layer and force a torch reinstall.
