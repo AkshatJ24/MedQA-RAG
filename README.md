@@ -13,9 +13,9 @@ A retrieval-augmented generation system over the NIH MedQuAD corpus: structure-a
 ![Groq](https://img.shields.io/badge/Groq-gpt--oss--20b-F55036)
 ![LangChain](https://img.shields.io/badge/LangChain-LCEL-1C3C3C)
 
-[Live demo](https://huggingface.co/spaces/iamAkshat/MedQA-RAG-assistant) · [How it works](#how-it-works) · [Results](#results) · [Limitations](#design-decisions-and-limitations)
+**[Live demo](https://medqa-rag.onrender.com/)** · [Streamlit version](https://huggingface.co/spaces/iamAkshat/MedQA-RAG-assistant) · [How it works](#how-it-works) · [Results](#results) · [Limitations](#design-decisions-and-limitations)
 
-<sub>The live Space still serves the original Streamlit UI. The screenshots below show the FastAPI interface that replaced it, which currently runs locally and in the container. Both share the same pipeline in <code>src/chain.py</code>.</sub>
+<sub>The live demo is the FastAPI interface shown below, running as a container on a free tier that sleeps after 15 minutes idle — the first visit wakes it. A Hugging Face Space still serves the original Streamlit UI from the same pipeline in <code>src/chain.py</code>. The demo is limited to 40 questions a day in total, because the Groq free tier allows 100 calls and each question costs two.</sub>
 
 ![MedQA answering a question with its retrieved NIH records](docs/screenshots/answer-with-sources.jpg)
 
@@ -206,8 +206,8 @@ The port is read from `$PORT` at run time and defaults to 7860, so the same imag
 
 | Part | Platform | Notes |
 |---|---|---|
-| Space (current) | **Hugging Face** — [MedQA-RAG-assistant](https://huggingface.co/spaces/iamAkshat/MedQA-RAG-assistant) | Serves the Streamlit UI. Synced from GitHub by a workflow that rewrites the README front-matter |
-| Container | `Dockerfile` + `render.yaml` | Free-tier blueprint for the FastAPI UI; `GROQ_API_KEY` is `sync: false` so it is never committed |
+| **FastAPI UI** | **Render** — [medqa-rag.onrender.com](https://medqa-rag.onrender.com/) | Docker blueprint in `render.yaml`, built from the root `Dockerfile`. Free tier: 512 MB, sleeps after 15 min idle. `GROQ_API_KEY` is `sync: false`, so it is set in the dashboard and never committed |
+| Streamlit UI | **Hugging Face** — [MedQA-RAG-assistant](https://huggingface.co/spaces/iamAkshat/MedQA-RAG-assistant) | Synced from GitHub by a workflow that injects the Space front-matter rather than keeping a second README |
 
 A GitHub Actions workflow mirrors `main` to the Space on every push, injecting the Space front-matter rather than keeping a second copy of the README. Docker and Gradio SDKs on a free Hugging Face Space require PRO, which is why the Space still runs Streamlit.
 
